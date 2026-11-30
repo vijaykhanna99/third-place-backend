@@ -31,13 +31,22 @@ final class ModelsDecodingTests: XCTestCase {
         XCTAssertEqual(genres.first?.programCount, 1)
         let page = try decoder.decode(ProgramsByGenreResponse.self, from: fixture("programsByGenre"))
         XCTAssertNil(page.nextCursor)
-        XCTAssertEqual(page.programs.first?.genre.first?.name, "Music")
+        let summary = try XCTUnwrap(page.programs.first)
+        XCTAssertEqual(summary.genre.first?.name, "Music")
+        XCTAssertEqual(summary.owner.handle, "third-place-official")
+        XCTAssertEqual(summary.episodeCount, 6)
+        XCTAssertEqual(summary.multiCamEpisodeCount, 1)
     }
 
     func testSearchShapes() throws {
         let search = try decoder.decode(SearchResponse.self, from: fixture("search"))
-        XCTAssertEqual(search.programs.first?.matchedBy, .episode)
-        XCTAssertFalse(search.programs.first?.episodes.isEmpty ?? true)
+        let result = try XCTUnwrap(search.programs.first)
+        XCTAssertEqual(result.matchedBy, .episode)
+        XCTAssertEqual(result.owner.displayName, "Third Place")
+        // Counts describe the whole program, not the matched episodes listed.
+        XCTAssertEqual(result.episodes.count, 2)
+        XCTAssertEqual(result.episodeCount, 6)
+        XCTAssertEqual(result.multiCamEpisodeCount, 1)
         let scoped = try decoder.decode(EpisodeSearchResponse.self, from: fixture("episodeSearch"))
         XCTAssertEqual(scoped.episodes.first?.seasonNumber, 1)
     }
