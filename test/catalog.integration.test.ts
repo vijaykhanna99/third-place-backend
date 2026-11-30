@@ -115,17 +115,31 @@ describe.runIf(Boolean(DB_URL))("catalog integration", () => {
     await app.close();
   });
 
-  async function createProgram(title: string, episodeTitles: string[][]) {
+  const ANGLE_NAMES = ["Main", "Side", "Overhead"];
+
+  /**
+   * `angles` gives each episode's camera-angle count, shaped like
+   * `episodeTitles`; an episode without an entry gets one angle.
+   */
+  async function createProgram(
+    title: string,
+    episodeTitles: string[][],
+    { angles = [], genreIDs = [genreId] }: { angles?: number[][]; genreIDs?: string[] } = {},
+  ) {
     const season = [];
     for (let s = 0; s < episodeTitles.length; s++) {
       const eps = [];
       for (let e = 0; e < episodeTitles[s]!.length; e++) {
+        const streams = [];
+        for (let a = 0; a < (angles[s]?.[e] ?? 1); a++) {
+          streams.push({ name: ANGLE_NAMES[a]!, uploadID: await seedUpload(1800 + e) });
+        }
         eps.push({
           number: e + 1,
           title: episodeTitles[s]![e]!,
           description: `Episode ${String(e + 1)} description`,
           publishedAt: new Date(Date.UTC(2026, 6, 1 + s * 10 + e)).toISOString(),
-          streams: [{ name: "Main", uploadID: await seedUpload(1800 + e) }],
+          streams,
         });
       }
       season.push({
@@ -142,7 +156,7 @@ describe.runIf(Boolean(DB_URL))("catalog integration", () => {
       payload: {
         title,
         description: "An immersive concert series",
-        genreIDs: [genreId],
+        genreIDs,
         thumbnailURL: "https://example.com/t.jpg",
         season,
       },
@@ -958,5 +972,158 @@ describe.runIf(Boolean(DB_URL))("catalog integration", () => {
       await app.inject({ method: "GET", url: "/api/v1/genres", headers: withKey })
     ).json<{ genres: { id: string; programCount: number }[] }>();
     expect(after.genres.find((g) => g.id === genreId)!.programCount).toBe(countBefore);
+  });
+
+  // ------------------------------------------------------- listing cards
+
+  interface Owner {
+    did: string;
+    handle: string;
+    displayName: string;
+    avatarURL: string | null;
+  }
+  interface Card {
+    id: string;
+    owner: Owner;
+    episodeCount: number;
+    multiCamEpisodeCount: number;
+  }
+  interface SearchCard extends Card {
+    matchedBy: string;
+    episodes: { title: string }[];
+  }
+
+  /**
+   * Two programs in a genre of their own:
+   * - "Multi": angles 1, 2, 3 in season 1 and 2, 1 in season 2; the season-2
+   *   two-angle episode is then deleted, leaving 4 episodes, 2 of them multi-cam.
+   *   Only the first and third episodes match the query `Encore{RUN}`.
+   * - "Empty": its only episode is deleted, leaving no episodes.
+   */
+  async function createCardPrograms(label: string) {
+    const [g] = await app.pgSql!`
+      INSERT INTO genres (id, name, description)
+      VALUES (gen_random_uuid(), ${`itest-cat:${label}${String(RUN)}`}, 'cards') RETURNING id`;
+    const cardsGenre = g!.id as string;
+
+    const multi = (
+      await createProgram(
+        `itest-cat:${label} Multi ${RUN}`,
+        [
+          [`Encore${RUN} Opening`, "Interlude", `Encore${RUN} Finale`],
+          ["Backstage", "Afterparty"],
+        ],
+        {
+          angles: [
+            [1, 2, 3],
+            [2, 1],
+          ],
+          genreIDs: [cardsGenre],
+        },
+      )
+    ).json<{ id: string; season: { episodes: { id: string; title: string }[] }[] }>();
+    const empty = (
+      await createProgram(`itest-cat:${label} Empty ${RUN}`, [["Only"]], { genreIDs: [cardsGenre] })
+    ).json<{ id: string; season: { episodes: { id: string; title: string }[] }[] }>();
+
+    const deleted = [
+      multi.season[1]!.episodes.find((e) => e.title === "Backstage")!.id,
+      empty.season[0]!.episodes[0]!.id,
+    ];
+    for (const episodeId of deleted) {
+      const del = await app.inject({
+        method: "POST",
+        url: `/api/v1/episodes/${episodeId}/delete`,
+        headers: authed(),
+      });
+      expect(del.statusCode).toBe(200);
+    }
+    return { genre: cardsGenre, multiId: multi.id, emptyId: empty.id };
+  }
+
+  /** Program detail is the reference: the counts must describe exactly its episodes. */
+  async function detailOf(programId: string) {
+    const detail = (
+      await app.inject({ method: "GET", url: `/api/v1/programs/${programId}`, headers: withKey })
+    ).json<{ owner: Owner; season: { episodes: { streams: unknown[] }[] }[] }>();
+    const live = detail.season.flatMap((s) => s.episodes);
+    return {
+      owner: detail.owner,
+      episodeCount: live.length,
+      multiCamEpisodeCount: live.filter((e) => e.streams.length >= 2).length,
+    };
+  }
+
+  it("lists each program's owner and episode counts in genre listings", async () => {
+    const { genre, multiId, emptyId } = await createCardPrograms("Cards");
+
+    const res = await app.inject({
+      method: "GET",
+      url: `/api/v1/genres/${genre}/programs`,
+      headers: withKey,
+    });
+    expect(res.statusCode).toBe(200);
+    expectContract("GET", "/api/v1/genres/{genreID}/programs", 200, res.json());
+    const cards = res.json<{ programs: Card[] }>().programs;
+    expect(cards.map((c) => c.id).sort()).toEqual([multiId, emptyId].sort());
+
+    const multi = cards.find((c) => c.id === multiId)!;
+    // Single- and multi-angle episodes count; the deleted multi-angle one does not.
+    expect(multi.episodeCount).toBe(4);
+    expect(multi.multiCamEpisodeCount).toBe(2);
+    expect(multi.owner).toEqual({
+      did: `did:tplace:${opAccountId}`,
+      handle: OP,
+      displayName: "Catalog Op",
+      avatarURL: null,
+    });
+    const detail = await detailOf(multiId);
+    expect(multi.owner).toEqual(detail.owner);
+    expect(multi.episodeCount).toBe(detail.episodeCount);
+    expect(multi.multiCamEpisodeCount).toBe(detail.multiCamEpisodeCount);
+
+    const empty = cards.find((c) => c.id === emptyId)!;
+    expect(empty.episodeCount).toBe(0);
+    expect(empty.multiCamEpisodeCount).toBe(0);
+    expect(empty.owner).toEqual(multi.owner);
+    expect(await detailOf(emptyId)).toMatchObject({ episodeCount: 0, multiCamEpisodeCount: 0 });
+  });
+
+  it("gives program totals in search results, whichever episodes matched", async () => {
+    const { multiId, emptyId } = await createCardPrograms("Found");
+    const search = async (query: string) => {
+      const res = await app.inject({
+        method: "GET",
+        url: `/api/v1/search?query=${encodeURIComponent(query)}`,
+        headers: withKey,
+      });
+      expect(res.statusCode).toBe(200);
+      expectContract("GET", "/api/v1/search", 200, res.json());
+      return res.json<{ programs: SearchCard[] }>().programs;
+    };
+
+    // Episode match: two of the four episodes, one of them multi-cam. The
+    // counts still cover the unmatched multi-cam episode.
+    const byEpisode = (await search(`Encore${RUN}`)).find((p) => p.id === multiId)!;
+    expect(byEpisode.matchedBy).toBe("episode");
+    expect(byEpisode.episodes.map((e) => e.title)).toEqual([
+      `Encore${RUN} Opening`,
+      `Encore${RUN} Finale`,
+    ]);
+    expect(byEpisode.episodeCount).toBe(4);
+    expect(byEpisode.multiCamEpisodeCount).toBe(2);
+    expect(byEpisode.owner).toEqual((await detailOf(multiId)).owner);
+
+    // Program match: every live episode is listed, and the counts agree.
+    const byProgram = (await search(`Found Multi ${RUN}`)).find((p) => p.id === multiId)!;
+    expect(byProgram.matchedBy).toBe("program");
+    expect(byProgram.episodes).toHaveLength(4);
+    expect(byProgram).toMatchObject({ episodeCount: 4, multiCamEpisodeCount: 2 });
+
+    const empty = (await search(`Found Empty ${RUN}`)).find((p) => p.id === emptyId)!;
+    expect(empty.matchedBy).toBe("program");
+    expect(empty.episodes).toHaveLength(0);
+    expect(empty).toMatchObject({ episodeCount: 0, multiCamEpisodeCount: 0 });
+    expect(empty.owner.handle).toBe(OP);
   });
 });

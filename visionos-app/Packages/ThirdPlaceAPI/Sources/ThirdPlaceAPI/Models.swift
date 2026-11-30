@@ -25,6 +25,11 @@ public struct ProgramSummary: Codable, Hashable, Identifiable, Sendable {
     public let thumbnailURL: URL
     public let genre: [GenreRef]
     public let updatedAt: Date
+    public let owner: Owner
+    /// Episodes across all seasons: exactly the ones program detail returns.
+    public let episodeCount: Int
+    /// How many of those episodes have two or more camera angles.
+    public let multiCamEpisodeCount: Int
 }
 
 /// Contract schema `Stream` — one camera angle (named StreamAngle in Swift: Foundation already has a `Stream`). `streamURL` carries a 15-minute token.
@@ -112,6 +117,11 @@ public struct SearchProgramResult: Codable, Hashable, Identifiable, Sendable {
     public let description: String
     public let thumbnailURL: URL
     public let genre: [GenreRef]
+    public let owner: Owner
+    /// The program's total, not `episodes.count`: `episodes` is capped at 20 and holds only the matches when `matchedBy == .episode`.
+    public let episodeCount: Int
+    /// How many of the program's episodes have two or more camera angles.
+    public let multiCamEpisodeCount: Int
     public let matchedBy: MatchedBy
     public let episodes: [EpisodeSummary]
 }
