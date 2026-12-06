@@ -51,6 +51,13 @@ export interface EpisodeSummaryView {
   publishedAt: string;
 }
 
+export interface OwnerView {
+  did: string;
+  handle: string;
+  displayName: string;
+  avatarURL: string | null;
+}
+
 export interface ProgramView {
   id: string;
   title: string;
@@ -61,7 +68,7 @@ export interface ProgramView {
   updatedAt: string;
   /** Approximate: anonymous client-reported playback starts across all live episodes. */
   viewCount: number;
-  owner: { did: string; handle: string; displayName: string; avatarURL: string | null };
+  owner: OwnerView;
   viewer: { isFollowing: boolean; isFavorited: boolean };
   season: {
     id: string;
@@ -79,6 +86,17 @@ export interface ProgramSummaryView {
   thumbnailURL: string;
   genre: GenreRef[];
   updatedAt: string;
+  owner: OwnerView;
+  /** Live episodes across all seasons: exactly the ones program detail lists. */
+  episodeCount: number;
+  /** How many of those episodes have two or more camera angles. */
+  multiCamEpisodeCount: number;
+}
+
+export interface SearchProgramResultView extends Omit<ProgramSummaryView, "updatedAt"> {
+  matchedBy: "program" | "episode";
+  /** Capped, and only the matches for `matchedBy: "episode"`; `episodeCount` is the program's total. */
+  episodes: EpisodeSummaryView[];
 }
 
 export interface CreateProgramInput {
@@ -126,6 +144,14 @@ export interface UpdateProgramInput {
 const { search: _programSearch, ...programCols } = getTableColumns(programs);
 const { search: _episodeSearch, ...episodeCols } = getTableColumns(episodes);
 
+/** The account columns a program's `owner` exposes (never the hash or email). */
+const ownerCols = {
+  did: accounts.did,
+  handle: accounts.handle,
+  displayName: accounts.displayName,
+  avatarUrl: accounts.avatarUrl,
+};
+
 /**
  * Upper bound on episodes returned per program in general search. Without it,
  * one request could serialize the full episode catalogue of every program on
@@ -139,6 +165,18 @@ type DbOrTx = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
 /** Row shapes as actually selected (i.e. without the `search` tsvector). */
 type ProgramRow = Omit<typeof programs.$inferSelect, "search">;
 type EpisodeRow = Omit<typeof episodes.$inferSelect, "search">;
+type OwnerRow = Pick<typeof accounts.$inferSelect, keyof typeof ownerCols>;
+
+/** A listing row: the program plus its owner, from one joined query. */
+interface ProgramCardRow {
+  program: ProgramRow;
+  owner: OwnerRow;
+}
+
+interface EpisodeCounts {
+  episodeCount: number;
+  multiCamEpisodeCount: number;
+}
 
 export class CatalogService {
   constructor(
@@ -156,7 +194,7 @@ export class CatalogService {
    */
   async getProgram(programId: string, seasonNumber?: number): Promise<ProgramView> {
     const [row] = await this.db
-      .select({ program: programCols, owner: accounts })
+      .select({ program: programCols, owner: ownerCols })
       .from(programs)
       .innerJoin(accounts, eq(programs.ownerAccountId, accounts.id))
       .where(and(eq(programs.id, programId), isNull(programs.deletedAt)))
@@ -233,12 +271,7 @@ export class CatalogService {
       createdAt: row.program.createdAt.toISOString(),
       updatedAt: row.program.updatedAt.toISOString(),
       viewCount: vc?.n ?? 0,
-      owner: {
-        did: row.owner.did,
-        handle: row.owner.handle,
-        displayName: row.owner.displayName,
-        avatarURL: row.owner.avatarUrl,
-      },
+      owner: CatalogService.toOwner(row.owner),
       // Always false in v1 — no end-user accounts exist (spec §3).
       viewer: { isFollowing: false, isFavorited: false },
       season: seasonRows.map((s) => ({
@@ -280,6 +313,57 @@ export class CatalogService {
       const list = out.get(r.programId) ?? [];
       list.push({ id: r.id, name: r.name });
       out.set(r.programId, list);
+    }
+    return out;
+  }
+
+  /** The contract's `Owner`, the same object in program detail and listings. */
+  private static toOwner(o: OwnerRow): OwnerView {
+    return {
+      did: o.did,
+      handle: o.handle,
+      displayName: o.displayName,
+      avatarURL: o.avatarUrl,
+    };
+  }
+
+  /**
+   * Episode counts for a page of programs, in one round-trip: the live
+   * episodes across all seasons (exactly what program detail lists), and how
+   * many of them have 2+ camera angles. A program with no live episodes has
+   * no entry, which reads as 0 and 0.
+   */
+  private async episodeCountsFor(programIds: string[]): Promise<Map<string, EpisodeCounts>> {
+    const out = new Map<string, EpisodeCounts>();
+    if (programIds.length === 0) return out;
+
+    // One row per live episode with its angle count, then one row per program.
+    const perEpisode = this.db
+      .select({
+        programId: seasons.programId,
+        angles: sql<number>`count(${episodeStreams.id})`.as("angles"),
+      })
+      .from(episodes)
+      .innerJoin(seasons, eq(episodes.seasonId, seasons.id))
+      .leftJoin(episodeStreams, eq(episodeStreams.episodeId, episodes.id))
+      .where(and(inArray(seasons.programId, programIds), isNull(episodes.deletedAt)))
+      .groupBy(seasons.programId, episodes.id)
+      .as("per_episode");
+
+    const rows = await this.db
+      .select({
+        programId: perEpisode.programId,
+        episodeCount: sql<number>`count(*)::int`,
+        multiCamEpisodeCount: sql<number>`(count(*) filter (where ${perEpisode.angles} >= 2))::int`,
+      })
+      .from(perEpisode)
+      .groupBy(perEpisode.programId);
+
+    for (const r of rows) {
+      out.set(r.programId, {
+        episodeCount: r.episodeCount,
+        multiCamEpisodeCount: r.multiCamEpisodeCount,
+      });
     }
     return out;
   }
@@ -331,9 +415,10 @@ export class CatalogService {
     const keyset = cursor ? lt(programs.id, cursor.id) : undefined;
 
     const rows = await this.db
-      .select({ program: programCols })
+      .select({ program: programCols, owner: ownerCols })
       .from(programs)
       .innerJoin(programGenres, eq(programGenres.programId, programs.id))
+      .innerJoin(accounts, eq(programs.ownerAccountId, accounts.id))
       .where(and(eq(programGenres.genreId, genreId), isNull(programs.deletedAt), keyset))
       .orderBy(desc(programs.id))
       .limit(limit + 1);
@@ -344,21 +429,27 @@ export class CatalogService {
       .innerJoin(programGenres, eq(programGenres.programId, programs.id))
       .where(and(eq(programGenres.genreId, genreId), isNull(programs.deletedAt)));
 
-    const page = rows.slice(0, limit).map((r) => r.program);
-    const genreMap = await this.genresFor(page.map((p) => p.id));
+    const page = rows.slice(0, limit);
+    const pageIds = page.map((r) => r.program.id);
+    const genreMap = await this.genresFor(pageIds);
+    const counts = await this.episodeCountsFor(pageIds);
 
     return {
       genreID: genreId,
       total: totalRow?.total ?? 0,
       nextCursor:
         rows.length > limit && page.length > 0
-          ? encodeCursor({ id: page[page.length - 1]!.id })
+          ? encodeCursor({ id: page[page.length - 1]!.program.id })
           : null,
-      programs: page.map((p) => this.toSummary(p, genreMap)),
+      programs: page.map((r) => this.toSummary(r, genreMap, counts)),
     };
   }
 
-  private toSummary(p: ProgramRow, genreMap: Map<string, GenreRef[]>): ProgramSummaryView {
+  private toSummary(
+    { program: p, owner }: ProgramCardRow,
+    genreMap: Map<string, GenreRef[]>,
+    counts: Map<string, EpisodeCounts>,
+  ): ProgramSummaryView {
     return {
       id: p.id,
       title: p.title,
@@ -366,6 +457,9 @@ export class CatalogService {
       thumbnailURL: p.thumbnailUrl,
       genre: genreMap.get(p.id) ?? [],
       updatedAt: p.updatedAt.toISOString(),
+      owner: CatalogService.toOwner(owner),
+      episodeCount: counts.get(p.id)?.episodeCount ?? 0,
+      multiCamEpisodeCount: counts.get(p.id)?.multiCamEpisodeCount ?? 0,
     };
   }
 
@@ -503,8 +597,9 @@ export class CatalogService {
     );
 
     const rows = await this.db
-      .select({ program: programCols })
+      .select({ program: programCols, owner: ownerCols })
       .from(programs)
+      .innerJoin(accounts, eq(programs.ownerAccountId, accounts.id))
       .where(and(where, keyset))
       .orderBy(desc(programs.id))
       .limit(limit + 1);
@@ -514,8 +609,11 @@ export class CatalogService {
       .from(programs)
       .where(where);
 
-    const page = rows.slice(0, limit).map((r) => r.program);
-    const genreMap = await this.genresFor(page.map((p) => p.id));
+    const page = rows.slice(0, limit);
+    const pageIds = page.map((r) => r.program.id);
+    const genreMap = await this.genresFor(pageIds);
+    // Program totals, independent of which episodes matched the query.
+    const counts = await this.episodeCountsFor(pageIds);
 
     // Which of these matched on their own text (vs only via an episode)?
     const directIds = new Set(
@@ -524,15 +622,7 @@ export class CatalogService {
             await this.db
               .select({ id: programs.id })
               .from(programs)
-              .where(
-                and(
-                  inArray(
-                    programs.id,
-                    page.map((p) => p.id),
-                  ),
-                  this.programMatch(query),
-                ),
-              )
+              .where(and(inArray(programs.id, pageIds), this.programMatch(query)))
           ).map((r) => r.id)
         : [],
     );
@@ -541,7 +631,6 @@ export class CatalogService {
     // per-program loop meant up to `limit` serial round-trips against a pool of
     // 10, on a public endpoint. Program-matched rows take all their episodes;
     // episode-matched rows take only the episodes that matched.
-    const pageIds = page.map((p) => p.id);
     const directList = [...directIds];
     const episodeRows = pageIds.length
       ? await this.db
@@ -571,20 +660,23 @@ export class CatalogService {
       byProgram.set(r.programId, list);
     }
 
-    const results = page.map((p) => ({
-      ...this.toSummary(p, genreMap),
-      matchedBy: directIds.has(p.id) ? "program" : "episode",
-      episodes: byProgram.get(p.id) ?? [],
-    }));
+    const results = page.map((r): SearchProgramResultView => {
+      const { updatedAt: _updatedAt, ...summary } = this.toSummary(r, genreMap, counts);
+      return {
+        ...summary,
+        matchedBy: directIds.has(r.program.id) ? "program" : "episode",
+        episodes: byProgram.get(r.program.id) ?? [],
+      };
+    });
 
     return {
       query,
       total: totalRow?.total ?? 0,
       nextCursor:
         rows.length > limit && page.length > 0
-          ? encodeCursor({ id: page[page.length - 1]!.id })
+          ? encodeCursor({ id: page[page.length - 1]!.program.id })
           : null,
-      programs: results.map(({ updatedAt: _updatedAt, ...rest }) => rest),
+      programs: results,
     };
   }
 

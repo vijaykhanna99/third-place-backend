@@ -593,6 +593,13 @@ paths:
                     thumbnailURL: https://media.3rd-place.example/thumbs/neon-nights.jpg
                     genre: [{ id: 01890a5d-ac96-774b-b111-000000000001, name: Music }]
                     updatedAt: "2026-08-01T10:00:00Z"
+                    owner:
+                      did: did:tplace:01890a5d-ac96-774b-b111-00000000a002
+                      handle: third-place-official
+                      displayName: Third Place
+                      avatarURL: https://media.3rd-place.example/thumbs/avatar-tp.png
+                    episodeCount: 6
+                    multiCamEpisodeCount: 1
         "403": { $ref: "#/components/responses/AppKeyRequired" }
         "404": { $ref: "#/components/responses/NotFound" }
 
@@ -650,7 +657,8 @@ paths:
         Episode-only match → the containing program with **only** matching episodes, `matchedBy: episode`.
 
         Episodes per program are capped at 20 in this response; use program detail or
-        episode search for the complete list. Results are ordered newest-created first
+        episode search for the complete list. `episodeCount` and `multiCamEpisodeCount`
+        always describe the whole program. Results are ordered newest-created first
         and paginated on an immutable key, so a sweep never skips or repeats a program.
       security: [{ AppKey: [] }]
       parameters:
@@ -682,6 +690,13 @@ paths:
                     description: An immersive concert series captured in 8K stereoscopic MV-HEVC.
                     thumbnailURL: https://media.3rd-place.example/thumbs/neon-nights.jpg
                     genre: [{ id: 01890a5d-ac96-774b-b111-000000000001, name: Music }]
+                    owner:
+                      did: did:tplace:01890a5d-ac96-774b-b111-00000000a002
+                      handle: third-place-official
+                      displayName: Third Place
+                      avatarURL: https://media.3rd-place.example/thumbs/avatar-tp.png
+                    episodeCount: 6
+                    multiCamEpisodeCount: 1
                     matchedBy: episode
                     episodes:
                       - id: 01890a5d-ac96-774b-b111-000000000301
@@ -1452,7 +1467,7 @@ components:
 
     ProgramSummary:
       type: object
-      required: [id, title, description, thumbnailURL, genre, updatedAt]
+      required: [id, title, description, thumbnailURL, genre, updatedAt, owner, episodeCount, multiCamEpisodeCount]
       properties:
         id: { type: string, format: uuid }
         title: { type: string }
@@ -1462,10 +1477,22 @@ components:
           type: array
           items: { $ref: "#/components/schemas/GenreRef" }
         updatedAt: { type: string, format: date-time }
+        owner: { $ref: "#/components/schemas/Owner" }
+        episodeCount:
+          type: integer
+          description: |
+            The program's episodes across all seasons: exactly the episodes
+            program details returns. 0 when the program has none.
+        multiCamEpisodeCount:
+          type: integer
+          description: |
+            How many of those episodes have two or more camera angles (`streams`).
+            Some episode is multi-cam when this is above 0; every episode is when
+            it equals a non-zero `episodeCount`.
 
     SearchProgramResult:
       type: object
-      required: [id, title, description, thumbnailURL, genre, matchedBy, episodes]
+      required: [id, title, description, thumbnailURL, genre, owner, episodeCount, multiCamEpisodeCount, matchedBy, episodes]
       properties:
         id: { type: string, format: uuid }
         title: { type: string }
@@ -1474,6 +1501,17 @@ components:
         genre:
           type: array
           items: { $ref: "#/components/schemas/GenreRef" }
+        owner: { $ref: "#/components/schemas/Owner" }
+        episodeCount:
+          type: integer
+          description: |
+            The program's episodes across all seasons, as in `ProgramSummary`: the
+            program's total, not the number of entries in `episodes`.
+        multiCamEpisodeCount:
+          type: integer
+          description: |
+            How many of the program's episodes have two or more camera angles, as
+            in `ProgramSummary`. Counts every episode, not only the matched ones.
         matchedBy: { type: string, enum: [program, episode] }
         episodes:
           type: array
